@@ -15,6 +15,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"image"
+	"image/color"
+	_ "image/jpeg"
+	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -109,6 +113,134 @@ func runPaddleOCR(ctx context.Context, binaryPath, device, inferenceEngine strin
 		lines = append(lines, l)
 	}
 	return lines, nil
+}
+
+// minOCRDimension and upscaleFactor: images whose shorter side is below
+// minOCRDimension get upscaled by upscaleFactor before OCR. Verified on a
+// real 700x933px handheld phone photo: PaddleX's own rotation/unwarping
+// preprocessing produced a clean, human-legible straightened image, yet
+// text recognition still garbled one row ("Adı/Given Name(s)" and "Doğum
+// Tarihi/Date of Birth" both misread as noise) — a genuine low-resolution
+// problem, not glare or skew. A plain 3x bilinear upscale alone took that
+// row from unreadable to 96-100% confidence correct. Already-high-
+// resolution images are left alone rather than always upscaled, since
+// that would only add processing time for images that don't need it.
+const (
+	minOCRDimension = 1500
+	upscaleFactor   = 3.0
+)
+
+// maybeUpscale decodes the image at path; if its shorter dimension is below
+// minOCRDimension, it upscales the image and writes it to a new temp PNG,
+// returning that path and a cleanup function. Otherwise it returns path
+// unchanged with a no-op cleanup.
+func maybeUpscale(path string) (usePath string, cleanup func(), err error) {
+	noop := func() {}
+
+	f, err := os.Open(path)
+	if err != nil {
+		return path, noop, fmt.Errorf("upscale: failed to open image: %w", err)
+	}
+	img, _, err := image.Decode(f)
+	f.Close()
+	if err != nil {
+		return path, noop, fmt.Errorf("upscale: failed to decode image: %w", err)
+	}
+
+	b := img.Bounds()
+	shortSide := b.Dx()
+	if b.Dy() < shortSide {
+		shortSide = b.Dy()
+	}
+	if shortSide >= minOCRDimension {
+		return path, noop, nil
+	}
+
+	upscaled := bilinearResize(img, upscaleFactor)
+	tmp, err := os.CreateTemp("", "mrz-upscaled-*.png")
+	if err != nil {
+		return path, noop, fmt.Errorf("upscale: failed to create temp file: %w", err)
+	}
+	if err := png.Encode(tmp, upscaled); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return path, noop, fmt.Errorf("upscale: failed to encode upscaled image: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		return path, noop, fmt.Errorf("upscale: failed to close temp file: %w", err)
+	}
+	return tmp.Name(), func() { os.Remove(tmp.Name()) }, nil
+}
+
+// bilinearResize scales img by factor using bilinear interpolation.
+func bilinearResize(img image.Image, factor float64) *image.RGBA {
+	src := img.Bounds()
+	dstW := int(float64(src.Dx()) * factor)
+	dstH := int(float64(src.Dy()) * factor)
+
+	out := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	for dy := 0; dy < dstH; dy++ {
+		sy := (float64(dy) + 0.5) / factor
+		for dx := 0; dx < dstW; dx++ {
+			sx := (float64(dx) + 0.5) / factor
+			out.Set(dx, dy, bilinearSample(img, src, sx, sy))
+		}
+	}
+	return out
+}
+
+func bilinearSample(img image.Image, bounds image.Rectangle, sx, sy float64) color.RGBA {
+	sx -= 0.5
+	sy -= 0.5
+	x0 := int(sx)
+	y0 := int(sy)
+	fx := sx - float64(x0)
+	fy := sy - float64(y0)
+	x0 += bounds.Min.X
+	y0 += bounds.Min.Y
+
+	c00 := sampleRGBA(img, bounds, x0, y0)
+	c10 := sampleRGBA(img, bounds, x0+1, y0)
+	c01 := sampleRGBA(img, bounds, x0, y0+1)
+	c11 := sampleRGBA(img, bounds, x0+1, y0+1)
+
+	return color.RGBA{
+		R: lerpChannel(c00.R, c10.R, c01.R, c11.R, fx, fy),
+		G: lerpChannel(c00.G, c10.G, c01.G, c11.G, fx, fy),
+		B: lerpChannel(c00.B, c10.B, c01.B, c11.B, fx, fy),
+		A: lerpChannel(c00.A, c10.A, c01.A, c11.A, fx, fy),
+	}
+}
+
+func lerpChannel(c00, c10, c01, c11 uint8, fx, fy float64) uint8 {
+	top := float64(c00)*(1-fx) + float64(c10)*fx
+	bottom := float64(c01)*(1-fx) + float64(c11)*fx
+	v := top*(1-fy) + bottom*fy
+	if v < 0 {
+		v = 0
+	}
+	if v > 255 {
+		v = 255
+	}
+	return uint8(v + 0.5)
+}
+
+func sampleRGBA(img image.Image, bounds image.Rectangle, x, y int) color.RGBA {
+	if x < bounds.Min.X {
+		x = bounds.Min.X
+	}
+	if x >= bounds.Max.X {
+		x = bounds.Max.X - 1
+	}
+	if y < bounds.Min.Y {
+		y = bounds.Min.Y
+	}
+	if y >= bounds.Max.Y {
+		y = bounds.Max.Y - 1
+	}
+	r, g, b, a := img.At(x, y).RGBA()
+	return color.RGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: uint8(a >> 8)}
 }
 
 // ---------------------------------------------------------------------
@@ -883,6 +1015,82 @@ func main() {
 	os.Exit(exitCode)
 }
 
+// tryParseMRZ selects and parses the three most likely MRZ lines out of
+// lines' raw text, if any. found=false means no MRZ-shaped triplet was
+// present (a normal, expected outcome for a card front).
+func tryParseMRZ(lines []ocrLine) (found bool, fields *mrzFields, checksums mrzChecksums, errs []string) {
+	rawTexts := make([]string, len(lines))
+	for i, l := range lines {
+		rawTexts[i] = l.Text
+	}
+	candidates, adjusted, ok := selectMRZLines(rawTexts)
+	if !ok {
+		return false, nil, mrzChecksums{}, nil
+	}
+	f, c, e, perr := parseTD1(candidates[0], candidates[1], candidates[2], time.Now())
+	if perr != nil {
+		return false, nil, mrzChecksums{}, nil
+	}
+	if adjusted[0] || adjusted[1] || adjusted[2] {
+		e = append(e, "mrz_line_length_invalid")
+	}
+	return true, f, c, e
+}
+
+// needsUpscaleRetry reports whether v looks incomplete enough to be worth
+// retrying at a higher resolution: at least one field on the relevant side
+// of the card (front fields, or back fields) came back empty despite at
+// least one other field on that same side being found — or nothing at all
+// was found on either side.
+func needsUpscaleRetry(v vizFields) bool {
+	front := []string{v.Surname, v.GivenNames, v.DocumentNumber, v.Nationality, v.DateOfBirth, v.Sex, v.ExpiryDate, v.PersonalNumber}
+	back := []string{v.MotherName, v.FatherName, v.IssuedBy}
+	frontHits, frontEmpty := countHitsAndEmpty(front)
+	backHits, backEmpty := countHitsAndEmpty(back)
+	if frontHits > 0 && frontEmpty > 0 {
+		return true
+	}
+	if backHits > 0 && backEmpty > 0 {
+		return true
+	}
+	return frontHits == 0 && backHits == 0
+}
+
+func countHitsAndEmpty(fields []string) (hits, empty int) {
+	for _, f := range fields {
+		if f == "" {
+			empty++
+		} else {
+			hits++
+		}
+	}
+	return hits, empty
+}
+
+// mergeVIZFields fills any field empty in base with fallback's value,
+// never overwriting a field base already found.
+func mergeVIZFields(base, fallback vizFields) vizFields {
+	pick := func(a, b string) string {
+		if a != "" {
+			return a
+		}
+		return b
+	}
+	return vizFields{
+		Surname:        pick(base.Surname, fallback.Surname),
+		GivenNames:     pick(base.GivenNames, fallback.GivenNames),
+		DocumentNumber: pick(base.DocumentNumber, fallback.DocumentNumber),
+		Nationality:    pick(base.Nationality, fallback.Nationality),
+		DateOfBirth:    pick(base.DateOfBirth, fallback.DateOfBirth),
+		Sex:            pick(base.Sex, fallback.Sex),
+		ExpiryDate:     pick(base.ExpiryDate, fallback.ExpiryDate),
+		PersonalNumber: pick(base.PersonalNumber, fallback.PersonalNumber),
+		MotherName:     pick(base.MotherName, fallback.MotherName),
+		FatherName:     pick(base.FatherName, fallback.FatherName),
+		IssuedBy:       pick(base.IssuedBy, fallback.IssuedBy),
+	}
+}
+
 func checkImage(label, path, binaryPath, device, inferenceEngine string, timeout time.Duration, printPII bool) error {
 	fmt.Printf("=== %s ===\n", label)
 
@@ -893,44 +1101,52 @@ func checkImage(label, path, binaryPath, device, inferenceEngine string, timeout
 	fmt.Printf("engine: paddleocr\n")
 	fmt.Printf("raw lines recognized: %d\n", len(lines))
 
-	rawTexts := make([]string, len(lines))
-	for i, l := range lines {
-		rawTexts[i] = l.Text
-	}
+	mrzFound, fields, checksums, errs := tryParseMRZ(lines)
+	viz := extractVIZFields(lines)
 
-	candidates, adjusted, ok := selectMRZLines(rawTexts)
-	if !ok {
-		fmt.Printf("mrz band: NOT FOUND\n")
-	} else {
-		fields, checksums, errs, perr := parseTD1(candidates[0], candidates[1], candidates[2], time.Now())
-		if perr != nil {
-			fmt.Printf("mrz band: NOT FOUND (%v)\n", perr)
-		} else {
-			if adjusted[0] || adjusted[1] || adjusted[2] {
-				errs = append(errs, "mrz_line_length_invalid")
-			}
-			fmt.Printf("mrz band: found\n")
-			fmt.Printf("checksums: document_number=%v dob=%v expiry=%v composite=%v tc_kimlik=%v\n",
-				checksums.DocumentNumberValid, checksums.DOBValid, checksums.ExpiryValid,
-				checksums.CompositeValid, checksums.TCKimlikValid)
-			fmt.Printf("all_icao_valid: %v\n", checksums.allICAOValid())
-			if len(errs) > 0 {
-				fmt.Printf("errors: %s\n", strings.Join(errs, ", "))
-			}
-			if printPII {
-				fmt.Printf("document_number: %s\n", fields.DocumentNumber)
-				fmt.Printf("surname: %s\n", fields.Surname)
-				fmt.Printf("given_names: %s\n", fields.GivenNames)
-				fmt.Printf("nationality: %s\n", fields.Nationality)
-				fmt.Printf("date_of_birth: %s\n", fields.DateOfBirth)
-				fmt.Printf("sex: %s\n", fields.Sex)
-				fmt.Printf("expiry_date: %s\n", fields.ExpiryDate)
-				fmt.Printf("personal_number: %s\n", fields.PersonalNumber)
+	// Upscaling helps some genuinely low-resolution photos a lot (verified:
+	// a 700x933px real phone photo went from several unreadable VIZ fields
+	// to all 8 correct) but can also occasionally cost an already-correct
+	// field elsewhere on the same pass, rather than being a uniform win —
+	// so it's only used as a fallback to fill in gaps, never to overwrite a
+	// field the first, normal-resolution pass already got right.
+	if needsUpscaleRetry(viz) {
+		if upPath, cleanup, uerr := maybeUpscale(path); uerr == nil && upPath != path {
+			defer cleanup()
+			if lines2, err2 := runPaddleOCR(context.Background(), binaryPath, device, inferenceEngine, timeout, upPath); err2 == nil {
+				viz = mergeVIZFields(viz, extractVIZFields(lines2))
+				if !mrzFound {
+					if found2, fields2, checksums2, errs2 := tryParseMRZ(lines2); found2 {
+						mrzFound, fields, checksums, errs = found2, fields2, checksums2, errs2
+					}
+				}
 			}
 		}
 	}
 
-	viz := extractVIZFields(lines)
+	if !mrzFound {
+		fmt.Printf("mrz band: NOT FOUND\n")
+	} else {
+		fmt.Printf("mrz band: found\n")
+		fmt.Printf("checksums: document_number=%v dob=%v expiry=%v composite=%v tc_kimlik=%v\n",
+			checksums.DocumentNumberValid, checksums.DOBValid, checksums.ExpiryValid,
+			checksums.CompositeValid, checksums.TCKimlikValid)
+		fmt.Printf("all_icao_valid: %v\n", checksums.allICAOValid())
+		if len(errs) > 0 {
+			fmt.Printf("errors: %s\n", strings.Join(errs, ", "))
+		}
+		if printPII {
+			fmt.Printf("document_number: %s\n", fields.DocumentNumber)
+			fmt.Printf("surname: %s\n", fields.Surname)
+			fmt.Printf("given_names: %s\n", fields.GivenNames)
+			fmt.Printf("nationality: %s\n", fields.Nationality)
+			fmt.Printf("date_of_birth: %s\n", fields.DateOfBirth)
+			fmt.Printf("sex: %s\n", fields.Sex)
+			fmt.Printf("expiry_date: %s\n", fields.ExpiryDate)
+			fmt.Printf("personal_number: %s\n", fields.PersonalNumber)
+		}
+	}
+
 	if printPII {
 		fmt.Printf("viz_surname: %s\n", viz.Surname)
 		fmt.Printf("viz_given_names: %s\n", viz.GivenNames)
