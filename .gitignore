@@ -4,3 +4,4 @@
 *.local.csv
 /out/
 /bin/
+/mrzcheck

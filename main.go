@@ -396,7 +396,14 @@ func parseTD1(line1, line2, line3 string, ref time.Time) (*mrzFields, mrzChecksu
 		errs = append(errs, "mrz_checksum_mismatch")
 	}
 
-	personalNumber := strings.TrimRight(optionalData1, "<")
+	// Trim on both sides: this field is not always left-justified — a real
+	// observed card encoded its 11-digit T.C. Kimlik No with a leading "<"
+	// filler as well as trailing ones ("<40096016028<<<"), and a
+	// TrimRight-only trim left a stray leading "<" that made the value 12
+	// characters instead of 11, silently failing the length check below
+	// even though the digits themselves were read correctly (confirmed by
+	// the composite checksum, which covers this exact field, passing).
+	personalNumber := strings.Trim(optionalData1, "<")
 	if len(personalNumber) == 11 {
 		checksums.TCKimlikValid = validateTCKimlik(personalNumber)
 	}
@@ -489,33 +496,164 @@ func vizNormalize(s string) string {
 	return vizNonAlnum.ReplaceAllString(strings.ToLower(s), "")
 }
 
-// isVIZLabel reports whether normalized line text w identifies field f's
-// label (Turkish and English variants, tolerant of "/" and spacing since
-// those are stripped by vizNormalize before this is checked).
-func isVIZLabel(f vizFieldKey, w string) bool {
+// vizLabelKeys returns field f's canonical label keys (Turkish and English
+// variants) to match against normalized line text.
+func vizLabelKeys(f vizFieldKey) []string {
 	switch f {
 	case vizSurname:
-		return strings.Contains(w, "soyadi") || strings.Contains(w, "surname")
+		return []string{"soyadi", "surname"}
 	case vizGivenNames:
-		return strings.Contains(w, "adigivenname") || strings.Contains(w, "ad/given") || (strings.HasPrefix(w, "ad") && strings.Contains(w, "given"))
+		return []string{"adigivenname"}
 	case vizDocumentNumber:
-		return strings.Contains(w, "belgeno") || strings.Contains(w, "documentno") || strings.Contains(w, "serino")
+		return []string{"belgeno", "documentno", "serino"}
 	case vizNationality:
-		return strings.Contains(w, "uyrugu") || strings.Contains(w, "nationality")
+		return []string{"uyrugu", "nationality"}
 	case vizDateOfBirth:
-		return strings.Contains(w, "dogum") || strings.Contains(w, "dateofbirth") || strings.Contains(w, "birth")
+		return []string{"dogum", "dateofbirth"}
 	case vizSex:
-		return strings.Contains(w, "cinsiyet") || strings.Contains(w, "gender")
+		return []string{"cinsiyet", "gender"}
 	case vizExpiryDate:
-		return strings.Contains(w, "gecerlilik") || strings.Contains(w, "validuntil") || strings.Contains(w, "songe")
+		return []string{"gecerlilik", "validuntil"}
 	case vizPersonalNumber:
-		return strings.Contains(w, "kimlikno") || strings.Contains(w, "identityno") || strings.Contains(w, "tckimlik")
+		return []string{"kimlikno", "identityno", "tckimlik"}
 	case vizMotherName:
-		return strings.Contains(w, "anneadi") || strings.Contains(w, "mothername")
+		return []string{"anneadi", "mothername"}
 	case vizFatherName:
-		return strings.Contains(w, "babaadi") || strings.Contains(w, "fathername")
+		return []string{"babaadi", "fathername"}
 	case vizIssuedBy:
-		return strings.Contains(w, "verenmakam") || strings.Contains(w, "issuedby")
+		return []string{"verenmakam", "issuedby"}
+	}
+	return nil
+}
+
+// isVIZLabelExact reports whether w contains one of field f's label keys
+// verbatim.
+func isVIZLabelExact(f vizFieldKey, w string) bool {
+	if f == vizGivenNames && strings.HasPrefix(w, "ad") && strings.Contains(w, "given") {
+		return true
+	}
+	for _, k := range vizLabelKeys(f) {
+		if strings.Contains(w, k) {
+			return true
+		}
+	}
+	return false
+}
+
+// isVIZLabelFuzzy reports whether w contains a substring within maxDist
+// edit-distance of one of field f's label keys, tolerating minor OCR typos
+// in the label text itself — e.g. a real observed read corrupted "Seri No
+// / Document No" to "Ser No / Docurment No", which exact substring
+// matching never finds since neither "serino" nor "documentno" appears
+// verbatim, silently dropping the field.
+func isVIZLabelFuzzy(f vizFieldKey, w string, maxDist int) bool {
+	if f == vizGivenNames && strings.HasPrefix(w, "ad") && fuzzyContains(w, "given", maxDist) {
+		return true
+	}
+	for _, k := range vizLabelKeys(f) {
+		if fuzzyContains(w, k, maxDist) {
+			return true
+		}
+	}
+	return false
+}
+
+// isMergedVIZLabelLine reports whether normalized line text w contains more
+// than one distinct field's label, e.g. "Dogum Tarihi/ Date of Birth
+// Cinsiyeti / Gender" detected as a single OCR line on some cards. Only
+// for such lines does estimating a field's position via its key's offset
+// within the line make sense; for an ordinary single-field label, the
+// line's own left edge is already the right anchor, and applying an
+// offset there only risks nudging it toward some other field's value by
+// coincidence.
+func isMergedVIZLabelLine(w string) bool {
+	matches := 0
+	for _, f := range vizAllFields {
+		if isVIZLabelExact(f, w) {
+			matches++
+			if matches > 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// vizLabelKeyOffset returns the character offset of field f's matched key
+// within normalized text w (exact substring match only — fuzzy-matched
+// labels fall back to offset 0, i.e. the line's own left edge, since a
+// fuzzy match has no single well-defined position). Used to estimate
+// where a field's label text starts within a line that may contain more
+// than one field's label merged together.
+func vizLabelKeyOffset(f vizFieldKey, w string) (offset int, ok bool) {
+	if f == vizGivenNames && strings.HasPrefix(w, "ad") {
+		if idx := strings.Index(w, "given"); idx >= 0 {
+			return idx, true
+		}
+	}
+	for _, k := range vizLabelKeys(f) {
+		if idx := strings.Index(w, k); idx >= 0 {
+			return idx, true
+		}
+	}
+	return 0, false
+}
+
+// isVIZLabel is isVIZLabelFuzzy at a fixed tolerance, used only to decide
+// whether a candidate VALUE line should be excluded from consideration
+// because it looks like some OTHER field's label (see extractVIZFields).
+func isVIZLabel(f vizFieldKey, w string) bool {
+	return isVIZLabelFuzzy(f, w, 2)
+}
+
+// levenshtein computes the edit distance between a and b.
+func levenshtein(a, b string) int {
+	la, lb := len(a), len(b)
+	dp := make([]int, lb+1)
+	for j := range dp {
+		dp[j] = j
+	}
+	for i := 1; i <= la; i++ {
+		prev := dp[0]
+		dp[0] = i
+		for j := 1; j <= lb; j++ {
+			tmp := dp[j]
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			dp[j] = minInt(minInt(dp[j]+1, dp[j-1]+1), prev+cost)
+			prev = tmp
+		}
+	}
+	return dp[lb]
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// fuzzyContains reports whether haystack contains a substring within
+// maxDist edit-distance of needle, tolerating small OCR typos (a dropped,
+// inserted, or substituted character) in label text that exact substring
+// matching would otherwise silently reject.
+func fuzzyContains(haystack, needle string, maxDist int) bool {
+	if strings.Contains(haystack, needle) {
+		return true
+	}
+	n := len(needle)
+	for start := 0; start < len(haystack); start++ {
+		for size := n - maxDist; size <= n+maxDist; size++ {
+			if size <= 0 || start+size > len(haystack) {
+				continue
+			}
+			if levenshtein(haystack[start:start+size], needle) <= maxDist {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -539,24 +677,67 @@ func extractVIZFields(lines []ocrLine) vizFields {
 	assigned := make([]bool, len(sorted))
 
 	for _, f := range vizAllFields {
+		// Exact matches are tried across every unassigned line before any
+		// fuzzy match is considered, anywhere: otherwise an accidental
+		// fuzzy match on an earlier, unrelated line (e.g. the card's own
+		// title "...KIMLIK KARTI" fuzzy-matching the "kimlikno" label key)
+		// would shadow a genuine exact match sitting further down.
 		labelIdx := -1
 		for i, l := range sorted {
 			if assigned[i] {
 				continue
 			}
-			if isVIZLabel(f, vizNormalize(l.Text)) {
+			if isVIZLabelExact(f, vizNormalize(l.Text)) {
 				labelIdx = i
 				break
 			}
 		}
 		if labelIdx == -1 {
+			for i, l := range sorted {
+				if assigned[i] {
+					continue
+				}
+				if isVIZLabelFuzzy(f, vizNormalize(l.Text), 1) {
+					labelIdx = i
+					break
+				}
+			}
+		}
+		if labelIdx == -1 {
 			continue
 		}
-		assigned[labelIdx] = true
+		// Deliberately NOT marking labelIdx as assigned: two labels can
+		// legitimately land in the same detected OCR line (e.g. "Dogum
+		// Tarihi/ Date of Birth Cinsiyeti / Gender" merged into one line
+		// on a real card), and each field must still be able to find that
+		// line as its own anchor. Only value lines are exclusive.
 		label := sorted[labelIdx]
-
+		// labelLeft estimates where THIS field's label text actually
+		// starts within the line, rather than always using the line's
+		// overall left edge — needed because a merged multi-label line's
+		// bounding box left edge belongs to whichever field's text comes
+		// first ("Dogum Tarihi..."), not to a later field sharing that
+		// same line ("...Cinsiyeti / Gender"). The key's character offset
+		// in the normalized text is mapped proportionally onto the line's
+		// pixel span as an approximation (normalization strips some
+		// characters, so this is not exact, but is far better than
+		// ignoring the offset entirely).
+		labelLeft := label.Left
+		normText := vizNormalize(label.Text)
+		if isMergedVIZLabelLine(normText) {
+			if offset, ok := vizLabelKeyOffset(f, normText); ok && len(normText) > 0 {
+				frac := float64(offset) / float64(len(normText))
+				labelLeft = label.Left + int(frac*float64(label.Right-label.Left))
+			}
+		}
+		// Take the first candidate within X tolerance in Top order (nearest
+		// row wins), not the globally closest X-distance across the whole
+		// Y-window: a wrong-row candidate can coincidentally have a
+		// slightly smaller X-distance than the correct, nearer-row one
+		// (observed: a DOB value 3px further in X than the real given-
+		// names value, but on a much closer row, lost to a naive global-
+		// minimum comparison).
 		valueIdx := -1
-		bestDist := labelValueXTolerance + 1
 		for i := labelIdx + 1; i < len(sorted); i++ {
 			if assigned[i] {
 				continue
@@ -565,16 +746,16 @@ func extractVIZFields(lines []ocrLine) vizFields {
 			if v.Top-label.Top > labelValueYMaxGap {
 				break
 			}
-			if matchesAnyVIZLabel(vizNormalize(v.Text)) {
+			if matchesAnyVIZLabel(vizNormalize(v.Text)) || isNonValueLine(vizNormalize(v.Text)) {
 				continue
 			}
-			dist := v.Left - label.Left
+			dist := v.Left - labelLeft
 			if dist < 0 {
 				dist = -dist
 			}
-			if dist < bestDist {
-				bestDist = dist
+			if dist <= labelValueXTolerance {
 				valueIdx = i
+				break
 			}
 		}
 		if valueIdx == -1 {
@@ -584,6 +765,15 @@ func extractVIZFields(lines []ocrLine) vizFields {
 		setVIZField(&out, f, sorted[valueIdx].Text)
 	}
 	return out
+}
+
+// isNonValueLine reports whether w looks like the label for a field this
+// tool doesn't track (e.g. the signature box), which matchesAnyVIZLabel
+// alone won't catch since it only checks against fields that ARE tracked.
+// Without this, such a line gets treated as an ordinary value and can be
+// wrongly assigned to whatever tracked field's search reaches it first.
+func isNonValueLine(w string) bool {
+	return fuzzyContains(w, "imzasi", 1) || fuzzyContains(w, "signature", 1)
 }
 
 func matchesAnyVIZLabel(w string) bool {
