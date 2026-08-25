@@ -734,6 +734,30 @@ func isMergedVIZLabelLine(w string) bool {
 // fuzzy match has no single well-defined position). Used to estimate
 // where a field's label text starts within a line that may contain more
 // than one field's label merged together.
+// vizColumnCalibrationSiblings maps a field that can appear in a merged
+// label line to the field(s) whose independently, cleanly resolved label
+// sits in the same card column — checked in order, first found wins. Based
+// on the consistent TR ID layout observed across every real test card:
+// Sex ("Cinsiyeti/Gender") shares Nationality's right column; DOB ("Doğum
+// Tarihi/Date of Birth") shares Surname/GivenNames/DocumentNumber's left
+// column.
+var vizColumnCalibrationSiblings = map[vizFieldKey][]vizFieldKey{
+	vizSex:         {vizNationality},
+	vizDateOfBirth: {vizSurname, vizGivenNames, vizDocumentNumber},
+}
+
+// calibratedLabelLeft looks up a sibling field's already-resolved label
+// Left position to use as f's column anchor, if one of f's known siblings
+// has been found.
+func calibratedLabelLeft(f vizFieldKey, labelLeftByField map[vizFieldKey]int) (int, bool) {
+	for _, sibling := range vizColumnCalibrationSiblings[f] {
+		if left, ok := labelLeftByField[sibling]; ok {
+			return left, true
+		}
+	}
+	return 0, false
+}
+
 func vizLabelKeyOffset(f vizFieldKey, w string) (offset int, ok bool) {
 	if f == vizGivenNames && strings.HasPrefix(w, "ad") {
 		if idx := strings.Index(w, "given"); idx >= 0 {
@@ -824,6 +848,12 @@ func extractVIZFields(lines []ocrLine) vizFields {
 
 	var out vizFields
 	assigned := make([]bool, len(sorted))
+	// labelLeftByField records each field's label Left once found, so a
+	// later field sharing a merged line with an earlier one can calibrate
+	// its column position from a sibling field's cleanly (non-merged)
+	// resolved label, rather than estimating via character offset within
+	// the merged line's (possibly OCR-corrupted) text.
+	labelLeftByField := map[vizFieldKey]int{}
 
 	for _, f := range vizAllFields {
 		// Exact matches are tried across every unassigned line before any
@@ -861,6 +891,7 @@ func extractVIZFields(lines []ocrLine) vizFields {
 		// on a real card), and each field must still be able to find that
 		// line as its own anchor. Only value lines are exclusive.
 		label := sorted[labelIdx]
+		labelLeftByField[f] = label.Left
 		// labelLeft estimates where THIS field's label text actually
 		// starts within the line, rather than always using the line's
 		// overall left edge — needed because a merged multi-label line's
@@ -872,11 +903,27 @@ func extractVIZFields(lines []ocrLine) vizFields {
 		// characters, so this is not exact, but is far better than
 		// ignoring the offset entirely).
 		labelLeft := label.Left
+		xTolerance := labelValueXTolerance
 		normText := vizNormalize(label.Text)
 		if isMergedVIZLabelLine(normText) {
-			if offset, ok := vizLabelKeyOffset(f, normText); ok && len(normText) > 0 {
+			if calibLeft, ok := calibratedLabelLeft(f, labelLeftByField); ok {
+				// A sibling field (Nationality for Sex; Surname/
+				// DocumentNumber for DOB) already resolved cleanly — its
+				// label sits in the same card column, and is exact where a
+				// character-offset guess within this merged, possibly
+				// OCR-corrupted line is not (observed: "Doğum Tarihi"
+				// misread as "Dokum irthi" threw the proportional estimate
+				// tens of pixels off). Tolerance stays tight since this
+				// anchor is trustworthy.
+				labelLeft = calibLeft
+			} else if offset, ok := vizLabelKeyOffset(f, normText); ok && len(normText) > 0 {
 				frac := float64(offset) / float64(len(normText))
 				labelLeft = label.Left + int(frac*float64(label.Right-label.Left))
+				// No calibration available (e.g. this is the very first
+				// merged-line field processed): fall back to the
+				// proportional character-offset estimate, with a wider
+				// tolerance since it's known to be less precise.
+				xTolerance = mergedLineXTolerance
 			}
 		}
 		// Take the first candidate within X tolerance in Top order (nearest
@@ -902,7 +949,7 @@ func extractVIZFields(lines []ocrLine) vizFields {
 			if dist < 0 {
 				dist = -dist
 			}
-			if dist <= labelValueXTolerance {
+			if dist <= xTolerance {
 				valueIdx = i
 				break
 			}
@@ -936,10 +983,14 @@ func matchesAnyVIZLabel(w string) bool {
 
 // labelValueYMaxGap bounds how far below a label (in pixels) its value may
 // sit; labelValueXTolerance bounds how far a value's left edge may drift
-// from its label's left edge (see extractVIZFields).
+// from its label's left edge for an ordinary single-field label (an exact
+// anchor); mergedLineXTolerance is the wider bound used when that anchor
+// is instead an approximate proportional offset within a merged multi-
+// label line (see extractVIZFields).
 const (
 	labelValueYMaxGap    = 120
 	labelValueXTolerance = 40
+	mergedLineXTolerance = 100
 )
 
 func setVIZField(f *vizFields, key vizFieldKey, value string) {
