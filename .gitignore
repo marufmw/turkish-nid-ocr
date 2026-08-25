@@ -1,0 +1,6 @@
+/testdata/corpus/
+/testdata/groundtruth/
+*.local.json
+*.local.csv
+/out/
+/bin/
