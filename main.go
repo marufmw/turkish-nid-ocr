@@ -540,6 +540,20 @@ func isVIZLabelExact(f vizFieldKey, w string) bool {
 	return false
 }
 
+// vizFuzzyUnsafeKeys lists label keys excluded from fuzzy matching because
+// they collide with another field's key at a dangerously small edit
+// distance. Observed: "dogum" (Turkish "birth", 5 chars) is edit-distance 1
+// from "docum" (a substring of "documentno"), so on a card where the real
+// DOB label was OCR-garbled beyond recognition, DOB's fuzzy fallback
+// matched Document Number's label instead — and then, since DOB's search
+// starts from that wrong label's position, went on to steal the expiry
+// date's value out from under the (correctly found) ExpiryDate field.
+// These keys remain valid for exact matching, which has no such
+// collision risk.
+var vizFuzzyUnsafeKeys = map[string]bool{
+	"dogum": true,
+}
+
 // isVIZLabelFuzzy reports whether w contains a substring within maxDist
 // edit-distance of one of field f's label keys, tolerating minor OCR typos
 // in the label text itself — e.g. a real observed read corrupted "Seri No
@@ -551,6 +565,9 @@ func isVIZLabelFuzzy(f vizFieldKey, w string, maxDist int) bool {
 		return true
 	}
 	for _, k := range vizLabelKeys(f) {
+		if vizFuzzyUnsafeKeys[k] {
+			continue
+		}
 		if fuzzyContains(w, k, maxDist) {
 			return true
 		}
